@@ -11,6 +11,7 @@ import mimetypes
 import re
 import secrets
 import shutil
+import sqlite3
 import statistics
 import subprocess
 import sys
@@ -2024,20 +2025,96 @@ def _selected_hsp_preview_correction(video: dict[str, object], cfg) -> dict[str,
         return view_correction
 
 
-def _queue_eta_model(db: DB, cfg) -> dict[str, object]:
-    """Learn a lightweight ETA model without loading HSP BLOBs/full rows."""
-    history = []
-    history_sql = """SELECT metadata_json, analysis_json
-                     FROM videos
-                     WHERE status='ready' AND analysis_json IS NOT NULL
-                     ORDER BY COALESCE(last_analyzed, date_added) DESC
-                     LIMIT 500"""
-    for row in db.iter_all(history_sql):
+def _iter_json_fields(db: DB, sql: str, columns: dict[str, tuple[str, ...]]):
+    """Yield {column: {key: value}} with a few top-level keys of JSON columns.
+
+    The status payload is polled every few seconds by dashboards (and by
+    external watchdogs). Parsing every video's full analysis_json in Python
+    for a handful of numbers cost ~2 s per poll on a ~1,000-video library, so
+    SQLite extracts just the keys needed. ``sql`` must contain ``{fields}``
+    and ``{valid}`` placeholders. As before, rows whose JSON does not parse
+    are skipped and NULL columns read as empty. Falls back to Python parsing
+    when SQLite lacks the JSON functions.
+    """
+    fields = ",".join(
+        f"json_extract({column},'$.{key}') AS \"{column}.{key}\""
+        for column, keys in columns.items() for key in keys
+    )
+    valid = " AND ".join(f"({column} IS NULL OR json_valid({column}))" for column in columns)
+    try:
+        rows = list(db.iter_all(sql.format(fields=fields, valid=valid)))
+    except sqlite3.OperationalError:
+        rows = None
+    if rows is not None:
+        for row in rows:
+            yield {
+                column: {key: row[f"{column}.{key}"] for key in keys if row[f"{column}.{key}"] is not None}
+                for column, keys in columns.items()
+            }
+        return
+    for row in db.iter_all(sql.format(fields=",".join(columns), valid="1")):
         try:
-            analysis = json.loads(row.get("analysis_json") or "{}")
-            metadata = json.loads(row.get("metadata_json") or "{}")
+            parsed = {column: json.loads(row.get(column) or "{}") for column in columns}
         except (TypeError, json.JSONDecodeError):
             continue
+        yield {
+            column: {key: parsed[column].get(key) for key in keys if parsed[column].get(key) is not None}
+            for column, keys in columns.items()
+        }
+
+
+_CONFIDENCE_KEYS = ("reason", "wb_confidence", "skin_confidence", "sampled_frames", "requested_samples")
+_ETA_ANALYSIS_KEYS = ("analysis_seconds", "candidate_samples", "target_samples", "sampled_frames")
+_ETA_METADATA_KEYS = ("video_codec", "width", "height")
+
+
+# Ready-video aggregates (average confidence, ETA history) only change when a
+# video finishes analysis, yet /api/status is polled every few seconds and each
+# computation reads every Ready video's analysis_json. Cache them, keyed on the
+# number of Ready videos, for at most this many seconds. (The key uses only the
+# status index: columns stored after the large JSON/BLOB columns, such as
+# last_analyzed, cost a walk through every row's overflow pages to read.)
+_READY_AGGREGATES_TTL_SECONDS = 30.0
+_ready_aggregates_cache: dict[str, tuple[tuple, float, dict[str, object]]] = {}
+
+
+def _ready_aggregates(db: DB) -> dict[str, object]:
+    marker = db.one("SELECT COUNT(*) AS n FROM videos WHERE status='ready'") or {}
+    key = (int(marker.get("n") or 0),)
+    cache_id = str(db.path)
+    cached = _ready_aggregates_cache.get(cache_id)
+    if cached and cached[0] == key and cached[1] > time.monotonic():
+        return cached[2]
+
+    confidence_sum = 0.0
+    confidence_count = 0
+    for row in _iter_json_fields(
+        db,
+        "SELECT {fields} FROM videos WHERE status='ready' AND analysis_json IS NOT NULL AND {valid}",
+        {"analysis_json": _CONFIDENCE_KEYS},
+    ):
+        confidence_sum += _confidence(row["analysis_json"])
+        confidence_count += 1
+    value = {
+        "average_confidence": (confidence_sum / confidence_count) if confidence_count else 0.0,
+        "eta_history": _eta_history(db),
+    }
+    _ready_aggregates_cache[cache_id] = (key, time.monotonic() + _READY_AGGREGATES_TTL_SECONDS, value)
+    return value
+
+
+def _eta_history(db: DB) -> list[dict[str, object]]:
+    history = []
+    history_sql = """SELECT {fields}
+                     FROM videos
+                     WHERE status='ready' AND analysis_json IS NOT NULL AND {valid}
+                     ORDER BY COALESCE(last_analyzed, date_added) DESC
+                     LIMIT 500"""
+    for row in _iter_json_fields(
+        db, history_sql, {"analysis_json": _ETA_ANALYSIS_KEYS, "metadata_json": _ETA_METADATA_KEYS}
+    ):
+        analysis = row["analysis_json"]
+        metadata = row["metadata_json"]
         try:
             seconds = float(analysis.get("analysis_seconds") or 0.0)
             samples = int(analysis.get("candidate_samples") or analysis.get("target_samples") or analysis.get("sampled_frames") or 0)
@@ -2050,6 +2127,12 @@ def _queue_eta_model(db: DB, cfg) -> dict[str, object]:
             "codec": str(metadata.get("video_codec") or "unknown"),
             "pixels": max(1, int(metadata.get("width") or 1) * int(metadata.get("height") or 1)),
         })
+    return history
+
+
+def _queue_eta_model(db: DB, cfg) -> dict[str, object]:
+    """Learn a lightweight ETA model without loading HSP BLOBs/full rows."""
+    history = _ready_aggregates(db)["eta_history"]
     global_rate = statistics.median([item["seconds_per_sample"] for item in history]) if history else 1.8
     global_pixels = statistics.median([item["pixels"] for item in history]) if history else 5760 * 2880
 
@@ -2127,16 +2210,7 @@ def _status_payload(db: DB, cfg, app: FastAPI, resolved_mode: str, accel) -> dic
         )
     }
 
-    confidence_sum = 0.0
-    confidence_count = 0
-    for row in db.iter_all("SELECT analysis_json FROM videos WHERE status='ready' AND analysis_json IS NOT NULL"):
-        try:
-            analysis = json.loads(row.get("analysis_json") or "{}")
-        except (TypeError, json.JSONDecodeError):
-            continue
-        confidence_sum += _confidence(analysis)
-        confidence_count += 1
-
+    average_confidence = float(_ready_aggregates(db)["average_confidence"])
     eta_model = _queue_eta_model(db, cfg)
     telemetry = gpu_telemetry(int(cfg.analysis.gpu_device)) if resolved_mode in {"gpu", "hybrid"} else None
     runtime_progress = dict(getattr(app.state, "analysis_progress", None) or {})
@@ -2179,7 +2253,7 @@ def _status_payload(db: DB, cfg, app: FastAPI, resolved_mode: str, accel) -> dic
             "favorites": int(summary.get("favorites") or 0),
             "rated": int(summary.get("rated") or 0),
             "average_rating": float(summary.get("average_rating") or 0.0),
-            "average_confidence": (confidence_sum / confidence_count) if confidence_count else 0.0,
+            "average_confidence": average_confidence,
             "duplicates": int(summary.get("duplicates") or 0),
             "continue_watching": int(summary.get("continue_watching") or 0),
             "by_status": by_status,

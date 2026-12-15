@@ -150,3 +150,71 @@ def test_idle_work_strip_is_really_hidden():
     # and leave the "Analyzing…" card on screen while HereTune is idle.
     assert '<section class="work-strip" id="workStrip" hidden>' in html
     assert ".work-strip[hidden] { display: none; }" in css
+
+
+def test_status_aggregates_extract_keys_skip_bad_json_and_refresh_on_new_ready(tmp_path: Path):
+    from fastapi.testclient import TestClient
+
+    from heretune import server
+    from heretune.server import create_app, now
+
+    cfg = _cfg(tmp_path)
+    app = create_app(cfg)
+    client = TestClient(app)
+    db = app.state.db
+
+    def insert(video_id: str, analysis: str | None, metadata: str | None):
+        db.exec(
+            """INSERT INTO videos(id,path,rel_path,title,size,mtime_ns,status,analysis_json,metadata_json,
+               date_added,last_seen,last_analyzed) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (video_id, str(tmp_path / f"{video_id}.mp4"), f"{video_id}.mp4", video_id, 1, 1, "ready",
+             analysis, metadata, now(), now(), now()),
+        )
+
+    good = {"wb_confidence": 0.8, "skin_confidence": 0.0, "sampled_frames": 10, "requested_samples": 10,
+            "analysis_seconds": 20.0, "candidate_samples": 10, "frames": list(range(2000))}
+    insert("a", json.dumps(good), json.dumps({"video_codec": "av1", "width": 100, "height": 50}))
+    insert("b", json.dumps({**good, "wb_confidence": 0.4, "analysis_seconds": 40.0}), None)
+    insert("broken", "{nope", None)
+    server._ready_aggregates_cache.clear()
+
+    status = client.get("/api/status").json()
+    # Corrupt analysis_json is skipped, NULL metadata reads as empty (as before).
+    assert abs(status["stats"]["average_confidence"] - 0.6) < 1e-9
+    assert status["queue_eta"]["history_count"] == 2
+    assert abs(status["queue_eta"]["seconds_per_sample"] - 3.0) < 1e-9
+
+    # A newly Ready video changes the cache key, so the next poll sees it.
+    insert("c", json.dumps({**good, "wb_confidence": 1.0}), None)
+    status = client.get("/api/status").json()
+    assert abs(status["stats"]["average_confidence"] - (0.8 + 0.4 + 1.0) / 3) < 1e-9
+
+
+def test_json_fallbacks_when_sqlite_lacks_json_functions(tmp_path: Path, monkeypatch):
+    import sqlite3
+
+    from heretune.server import _iter_json_fields
+
+    cfg = _cfg(tmp_path)
+    _write(cfg, "v.mp4", b"v" * 300000)
+    db = DB(cfg.db_path)
+    Library(db, cfg).scan()
+    db.exec("UPDATE videos SET status='ready', analysis_json=?",
+            (json.dumps({"analysis_version": "x", "wb_confidence": 0.5, "big": [1, 2, 3]}),))
+
+    real_all, real_iter = db.all, db.iter_all
+
+    def no_json(real):
+        def call(sql, parameters=()):
+            if "json_" in sql:
+                raise sqlite3.OperationalError("no such function: json_extract")
+            return real(sql, parameters)
+        return call
+
+    monkeypatch.setattr(db, "all", no_json(real_all))
+    monkeypatch.setattr(db, "iter_all", no_json(real_iter))
+    assert db.scan_rows()[0]["analysis"]["analysis_version"] == "x"
+    rows = list(_iter_json_fields(
+        db, "SELECT {fields} FROM videos WHERE {valid}", {"analysis_json": ("wb_confidence", "missing")}
+    ))
+    assert rows == [{"analysis_json": {"wb_confidence": 0.5}}]
