@@ -56,18 +56,16 @@ class Library:
         self.cfg = cfg
 
     def _refresh_duplicates(self) -> int:
-        self.db.exec("UPDATE videos SET duplicate_group=NULL")
-        groups = self.db.all(
-            """SELECT content_fingerprint, COUNT(*) AS n
-               FROM videos WHERE status!='missing' AND content_fingerprint IS NOT NULL
-               GROUP BY content_fingerprint HAVING COUNT(*) > 1"""
-        )
-        for group in groups:
-            self.db.exec(
-                "UPDATE videos SET duplicate_group=? WHERE status!='missing' AND content_fingerprint=?",
-                (group["content_fingerprint"], group["content_fingerprint"]),
-            )
-        return len(groups)
+        # One statement that only writes rows whose group actually changes, so an
+        # idle rescan does not rewrite every video row.
+        duplicates = """SELECT content_fingerprint FROM videos
+                        WHERE status!='missing' AND content_fingerprint IS NOT NULL
+                        GROUP BY content_fingerprint HAVING COUNT(*) > 1"""
+        wanted = f"""CASE WHEN status!='missing' AND content_fingerprint IN ({duplicates})
+                          THEN content_fingerprint END"""
+        self.db.exec(f"UPDATE videos SET duplicate_group=({wanted}) WHERE duplicate_group IS NOT ({wanted})")
+        row = self.db.one(f"SELECT COUNT(*) AS n FROM ({duplicates})")
+        return int((row or {}).get("n") or 0)
 
     def scan(self) -> dict[str, object]:
         roots = library_roots(self.cfg)
@@ -92,6 +90,9 @@ class Library:
         errors: list[str] = []
         added = changed = unchanged = stale = renamed = fingerprinted = 0
         relocation_reconciled = 0
+        # Unchanged videos only need last_seen refreshed; write those in one
+        # transaction at the end instead of one committed UPDATE per file.
+        touched: list[str] = []
         retired_ids: set[str] = set()
         timestamp = now()
         root_results: list[dict[str, object]] = []
@@ -251,6 +252,16 @@ class Library:
                                 (str(path), relative, root_text, title, timestamp, fp, FINGERPRINT_VERSION, path_id),
                             )
                             stale += 1
+                        elif (
+                            previous.get("status") != "missing"
+                            and previous.get("content_fingerprint")
+                            and previous.get("path") == str(path)
+                            and previous.get("rel_path") == relative
+                            and previous.get("library_root") == root_text
+                            and previous.get("title") == title
+                        ):
+                            touched.append(path_id)
+                            unchanged += 1
                         else:
                             self.db.exec(
                                 """UPDATE videos SET path=?, rel_path=?, library_root=?, title=?, last_seen=?,
@@ -269,6 +280,8 @@ class Library:
                 "root": root_text, "reachable": True, "seen": root_seen,
                 "partial": bool(root_errors), "errors": root_errors[:10],
             })
+
+        self.db.touch_seen(touched, timestamp)
 
         def row_root_key(video: dict[str, object]) -> str | None:
             stored = str(video.get("library_root") or "").strip()
@@ -352,7 +365,7 @@ class Library:
                 relocation_reconciled += 1
                 renamed += 1
 
-        missing = 0
+        missing = newly_missing = 0
         for video_id, video in old.items():
             if video_id in seen or video_id in retired_ids:
                 continue
@@ -361,7 +374,9 @@ class Library:
             # unreachable/partially scanned root does not, preventing a flaky NAS
             # from making thousands of titles disappear on a transient failure.
             if key is None or key not in configured_root_keys or key in root_success:
-                self.db.exec("UPDATE videos SET status='missing' WHERE id=?", (video_id,))
+                if video.get("status") != "missing":
+                    self.db.exec("UPDATE videos SET status='missing' WHERE id=?", (video_id,))
+                    newly_missing += 1
                 missing += 1
 
         duplicate_groups = self._refresh_duplicates()
@@ -376,6 +391,7 @@ class Library:
             "unchanged": unchanged,
             "stale_requeued": stale,
             "missing": missing,
+            "newly_missing": newly_missing,
             "partial": bool(errors),
             "errors": errors[:20],
             "roots": root_results,

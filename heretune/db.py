@@ -208,14 +208,51 @@ class DB:
                 value[destination] = {}
         return value
 
+    # The scanner only looks at these keys of analysis_json. Reading and parsing
+    # the full JSON (often ~100 KB per video) on every periodic rescan cost
+    # seconds per pass on a ~1,000-video library.
+    _SCAN_ANALYSIS_KEYS = ("analysis_version", "gpu_probe_version", "gpu_preflight_fallback")
+
     def scan_rows(self) -> list[dict[str, Any]]:
-        """Rows needed by the library scanner, excluding HSP BLOBs."""
-        rows = self.all(
-            """SELECT id,path,rel_path,library_root,title,size,mtime_ns,status,analysis_json,
-                      content_fingerprint,fingerprint_version,date_added,last_seen
-               FROM videos ORDER BY rel_path COLLATE NOCASE"""
+        """Rows needed by the library scanner, excluding HSP BLOBs and bulky JSON."""
+        extracted = ",".join(
+            f"CASE WHEN json_valid(analysis_json) THEN json_extract(analysis_json,'$.{key}') END AS a_{key}"
+            for key in self._SCAN_ANALYSIS_KEYS
         )
-        return [self.inflate_selected(row) for row in rows if row]
+        try:
+            rows = self.all(
+                f"""SELECT id,path,rel_path,library_root,title,size,mtime_ns,status,{extracted},
+                          content_fingerprint,fingerprint_version,date_added,last_seen
+                   FROM videos ORDER BY rel_path COLLATE NOCASE"""
+            )
+        except sqlite3.OperationalError:
+            # SQLite built without the JSON functions: parse in Python instead.
+            rows = self.all(
+                """SELECT id,path,rel_path,library_root,title,size,mtime_ns,status,analysis_json,
+                          content_fingerprint,fingerprint_version,date_added,last_seen
+                   FROM videos ORDER BY rel_path COLLATE NOCASE"""
+            )
+            return [self.inflate_selected(row) for row in rows if row]
+        result = []
+        for row in rows:
+            analysis = {}
+            for key in self._SCAN_ANALYSIS_KEYS:
+                value = row.pop(f"a_{key}", None)
+                if value is not None:
+                    analysis[key] = value
+            row["analysis"] = analysis
+            result.append(row)
+        return result
+
+    def touch_seen(self, video_ids: Iterable[str], timestamp: str) -> int:
+        """Record that unchanged videos were seen by a scan, in one transaction."""
+        rows = [(timestamp, video_id) for video_id in video_ids]
+        if not rows:
+            return 0
+        with self._write_lock, self.connect() as connection:
+            connection.executemany("UPDATE videos SET last_seen=? WHERE id=?", rows)
+            connection.commit()
+        return len(rows)
 
     def reconcile_relocation(self, canonical_id: str, transient_id: str) -> bool:
         """Collapse a transient duplicate row back into the historical identity.

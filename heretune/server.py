@@ -254,6 +254,14 @@ def now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+# Library.scan() result keys that mean the library actually changed (or could
+# not be fully read) and open dashboards should refresh.
+_SCAN_CHANGE_KEYS = (
+    "added", "changed", "renamed", "relocation_reconciled",
+    "stale_requeued", "newly_missing", "partial",
+)
+
+
 async def _daemon_to_thread(func, /, *args, **kwargs):
     """Run blocking work in a daemon thread so shutdown never waits on it forever."""
     loop = asyncio.get_running_loop()
@@ -2756,7 +2764,10 @@ def create_app(cfg) -> FastAPI:
                 try:
                     result = await _daemon_to_thread(library.scan)
                     db.exec("DELETE FROM settings WHERE key='last_scan_error'")
-                    live.publish("library", reason="scan", **{k: v for k, v in result.items() if k != "errors"})
+                    # An idle rescan that found nothing new should not make every
+                    # open dashboard reload its library table once a minute.
+                    if any(result.get(key) for key in _SCAN_CHANGE_KEYS):
+                        live.publish("library", reason="scan", **{k: v for k, v in result.items() if k != "errors"})
                 except Exception as exc:
                     db.exec(
                         """INSERT INTO settings(key,value) VALUES('last_scan_error',?)
