@@ -73,6 +73,7 @@ h1 em { margin-top: .02em; font-style: normal; background: linear-gradient(90deg
 .stat-card span, .stat-card small { display: block; color: var(--muted); font-size: 12px; }
 .stat-card strong { font-size: 30px; letter-spacing: -.04em; display: block; margin: 6px 0 3px; }
 .work-strip { margin-top: 18px; border: 1px solid rgba(140,108,255,.25); background: rgba(140,108,255,.075); border-radius: 15px; min-height: 72px; padding: 14px 18px; display: grid; grid-template-columns: auto minmax(0,1fr) minmax(170px, 25%); align-items: center; gap: 15px; }
+.work-strip[hidden] { display: none; }
 .spinner { width: 30px; height: 30px; border: 3px solid rgba(255,255,255,.1); border-top-color: var(--purple-2); border-radius: 50%; animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .work-strip strong, .work-strip span { display: block; }.work-strip span { color: var(--muted); font-size: 12px; margin-top: 3px; }.work-copy{min-width:0}
